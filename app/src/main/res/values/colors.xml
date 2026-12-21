@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="noc_bg">#0A0F18</color>
+    <color name="noc_surface">#121A28</color>
+    <color name="noc_cyan">#00D4FF</color>
+    <color name="noc_emerald">#10B981</color>
+</resources>
