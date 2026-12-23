@@ -1,508 +1,456 @@
-package com.netpulse.admin.ui.screens
+package com.netpulse.admin.network
 
-import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.PlayArrow
-import androidx.compose.material.icons.rounded.Share
-import androidx.compose.material.icons.rounded.Stop
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Text
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateListOf
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
+import com.netpulse.admin.model.DnsRecord
+import com.netpulse.admin.model.LanHost
 import com.netpulse.admin.model.PingSample
+import com.netpulse.admin.model.PingStats
 import com.netpulse.admin.model.PortScanResult
 import com.netpulse.admin.model.TracerouteHop
-import com.netpulse.admin.network.DiagnosticsEngine
-import com.netpulse.admin.ui.components.NocCard
-import com.netpulse.admin.ui.components.SectionHeader
-import com.netpulse.admin.ui.components.SegmentedPillBar
-import com.netpulse.admin.ui.components.SparklineChart
-import com.netpulse.admin.ui.components.StatusPill
-import com.netpulse.admin.ui.theme.LocalNocColors
-import com.netpulse.admin.util.ShareUtils
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
-import java.util.Locale
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.HttpURLConnection
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.net.URL
+import java.net.URLEncoder
+import kotlin.math.abs
 
-@Composable
-fun DiagnosticsScreen(
-    gatewayIp: String,
-    presetHost: String?,
-    presetTab: Int?,
-    onPresetConsumed: () -> Unit
-) {
-    val c = LocalNocColors.current
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
+object DiagnosticsEngine {
 
-    var subTab by remember { mutableStateOf(0) } // 0=Ping, 1=Traceroute, 2=Ports
-    var targetHost by remember { mutableStateOf(gatewayIp.takeIf { it != "—" } ?: "1.1.1.1") }
+    private val HOST_REGEX = Regex("^[a-zA-Z0-9._:-]+$")
+    private val TIME_REGEX = Regex("time=([\\d.]+)\\s*ms", RegexOption.IGNORE_CASE)
+    private val TTL_REGEX = Regex("ttl=(\\d+)", RegexOption.IGNORE_CASE)
+    private val FROM_REGEX = Regex("from\\s+([^\\s:]+)", RegexOption.IGNORE_CASE)
+    private val PAREN_IP_REGEX = Regex("\\(([\\d.:a-fA-F]+)\\)")
 
-    // Ping state
-    val pingSamples = remember { mutableStateListOf<PingSample>() }
-    var pingRunning by remember { mutableStateOf(false) }
-    var pingJob by remember { mutableStateOf<Job?>(null) }
+    val COMMON_PORTS: List<Pair<Int, String>> = listOf(
+        21 to "FTP",
+        22 to "SSH",
+        23 to "Telnet",
+        25 to "SMTP",
+        53 to "DNS",
+        80 to "HTTP",
+        110 to "POP3",
+        123 to "NTP",
+        139 to "NetBIOS",
+        143 to "IMAP",
+        161 to "SNMP",
+        389 to "LDAP",
+        443 to "HTTPS",
+        445 to "SMB",
+        554 to "RTSP",
+        636 to "LDAPS",
+        993 to "IMAPS",
+        1433 to "MSSQL",
+        1883 to "MQTT",
+        3306 to "MySQL",
+        3389 to "RDP",
+        5432 to "Postgres",
+        8080 to "HTTP-Alt",
+        8443 to "HTTPS-Alt",
+        9100 to "JetDirect"
+    )
 
-    // Traceroute state
-    val hops = remember { mutableStateListOf<TracerouteHop>() }
-    var traceRunning by remember { mutableStateOf(false) }
-    var traceJob by remember { mutableStateOf<Job?>(null) }
+    private val SERVICE_MAP = COMMON_PORTS.toMap()
 
-    // Port scan state
-    val portResults = remember { mutableStateListOf<PortScanResult>() }
-    var portRunning by remember { mutableStateOf(false) }
-    var portJob by remember { mutableStateOf<Job?>(null) }
-    var customPortMode by remember { mutableStateOf(false) }
-    var portRangeInput by remember { mutableStateOf("1-1024") }
-    var showClosedPorts by remember { mutableStateOf(false) }
-    var portProgress by remember { mutableStateOf(0f) }
-
-    LaunchedEffect(presetHost, presetTab) {
-        if (presetHost != null) {
-            targetHost = presetHost
-            subTab = presetTab ?: 0
-            onPresetConsumed()
-        }
+    fun sanitizeHost(raw: String): String? {
+        val h = raw.trim()
+            .removePrefix("https://")
+            .removePrefix("http://")
+            .substringBefore("/")
+            .substringBefore("?")
+            .trim()
+        if (h.isEmpty() || h.length > 253) return null
+        if (!HOST_REGEX.matches(h)) return null
+        return h
     }
 
-    val pingStats = remember(pingSamples.size) { DiagnosticsEngine.computePingStats(pingSamples.toList()) }
+    suspend fun pingOnce(rawHost: String, seq: Int, timeoutSec: Int = 1): PingSample =
+        withContext(Dispatchers.IO) {
+            val host = sanitizeHost(rawHost)
+                ?: return@withContext PingSample(seq, false, null, null, "Invalid hostname or IP")
+            try {
+                val proc = ProcessBuilder(
+                    "/system/bin/ping",
+                    "-c", "1",
+                    "-W", timeoutSec.coerceIn(1, 5).toString(),
+                    host
+                ).redirectErrorStream(true).start()
 
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
-        item {
-            SegmentedPillBar(
-                options = listOf("Ping / MTR", "Traceroute", "Port Scan"),
-                selectedIndex = subTab,
-                onSelected = { subTab = it }
-            )
-        }
+                val output = proc.inputStream.bufferedReader().use(BufferedReader::readText)
+                val exit = proc.waitFor()
+                val timeMatch = TIME_REGEX.find(output)
+                val ttlMatch = TTL_REGEX.find(output)
+                val rtt = timeMatch?.groupValues?.get(1)?.toDoubleOrNull()
+                val ttl = ttlMatch?.groupValues?.get(1)?.toIntOrNull()
 
-        item {
-            NocCard {
-                OutlinedTextField(
-                    value = targetHost,
-                    onValueChange = { targetHost = it },
-                    label = { Text("Target Host / IPv4") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Spacer(modifier = Modifier.height(8.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    val gw = gatewayIp.takeIf { it != "—" }
-                    listOfNotNull(gw, "1.1.1.1", "8.8.8.8").distinct().forEach { preset ->
-                        FilterChip(
-                            selected = targetHost == preset,
-                            onClick = { targetHost = preset },
-                            label = { Text(if (preset == gw) "GW ($preset)" else preset, fontSize = 11.sp) }
-                        )
-                    }
+                if (exit == 0 && rtt != null) {
+                    val fromIp = FROM_REGEX.find(output)?.groupValues?.get(1) ?: host
+                    PingSample(seq, true, rtt, ttl, "Reply from $fromIp")
+                } else {
+                    PingSample(seq, false, null, null, "Request timed out")
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                PingSample(seq, false, null, null, e.message ?: "Ping error")
             }
         }
 
-        when (subTab) {
-            0 -> {
-                item {
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(
-                            onClick = {
-                                if (pingRunning) {
-                                    pingJob?.cancel()
-                                    pingRunning = false
-                                } else {
-                                    pingSamples.clear()
-                                    pingRunning = true
-                                    pingJob = scope.launch {
-                                        try {
-                                            var seq = 1
-                                            while (isActive) {
-                                                val sample = DiagnosticsEngine.pingOnce(targetHost, seq++)
-                                                pingSamples.add(0, sample)
-                                                if (pingSamples.size > 120) pingSamples.removeAt(pingSamples.lastIndex)
-                                                delay(850)
-                                            }
-                                        } catch (_: CancellationException) {
-                                        } finally {
-                                            pingRunning = false
-                                        }
-                                    }
-                                }
-                            },
-                            colors = ButtonDefaults.buttonColors(containerColor = if (pingRunning) c.fault else c.primary),
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Icon(
-                                if (pingRunning) Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
-                                contentDescription = null,
-                                tint = if (pingRunning) Color.White else Color(0xFF00141A)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                if (pingRunning) "Stop Ping" else "Start Ping",
-                                color = if (pingRunning) Color.White else Color(0xFF00141A),
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
-                        IconButton(
-                            onClick = {
-                                val csv = buildString {
-                                    append("Seq,Host,Success,RttMs,TTL,Message\n")
-                                    pingSamples.reversed().forEach {
-                                        append("${it.seq},$targetHost,${it.success},${it.rttMs ?: ""},${it.ttl ?: ""},${it.message}\n")
-                                    }
-                                }
-                                ShareUtils.shareText(context, "Ping CSV ($targetHost)", csv, "text/csv")
-                            },
-                            enabled = pingSamples.isNotEmpty()
-                        ) {
-                            Icon(Icons.Rounded.Share, contentDescription = "Export CSV", tint = c.primary)
-                        }
-                    }
-                }
-
-                item {
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        NocCard(modifier = Modifier.weight(1f), elevated = true) {
-                            Text("LOSS", color = c.textMuted, fontSize = 10.sp, fontWeight = FontWeight.Bold)
-                            Text(
-                                String.format(Locale.US, "%.1f%%", pingStats.lossPercent),
-                                color = if (pingStats.lossPercent > 0) c.fault else c.healthy,
-                                style = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 14.sp, fontWeight = FontWeight.Bold)
-                            )
-                            Text("${pingStats.received}/${pingStats.sent}", color = c.textMuted, fontSize = 10.sp)
-                        }
-                        NocCard(modifier = Modifier.weight(1f), elevated = true) {
-                            Text("AVG / JITTER", color = c.textMuted, fontSize = 10.sp, fontWeight = FontWeight.Bold)
-                            Text(
-                                pingStats.avgMs?.let { String.format(Locale.US, "%.1f ms", it) } ?: "—",
-                                color = c.primary,
-                                style = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 14.sp, fontWeight = FontWeight.Bold)
-                            )
-                            Text(
-                                pingStats.jitterMs?.let { String.format(Locale.US, "±%.1f ms", it) } ?: "—",
-                                color = c.textMuted,
-                                fontSize = 10.sp
-                            )
-                        }
-                        NocCard(modifier = Modifier.weight(1f), elevated = true) {
-                            Text("MIN / MAX", color = c.textMuted, fontSize = 10.sp, fontWeight = FontWeight.Bold)
-                            Text(
-                                pingStats.minMs?.let { String.format(Locale.US, "%.1f", it) } ?: "—",
-                                color = c.healthy,
-                                style = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 13.sp, fontWeight = FontWeight.Bold)
-                            )
-                            Text(
-                                pingStats.maxMs?.let { String.format(Locale.US, "%.1f ms", it) } ?: "—",
-                                color = c.warning,
-                                fontSize = 10.sp
-                            )
-                        }
-                    }
-                }
-
-                if (pingSamples.size >= 2) {
-                    item {
-                        val series = pingSamples.reversed().map { it.rttMs?.toFloat() ?: 0f }
-                        SparklineChart(values = series, lineColor = c.primary, height = 74.dp)
-                    }
-                }
-
-                items(pingSamples, key = { it.seq }) { s ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(c.surface)
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text("#${s.seq}", color = c.textMuted, style = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 11.sp))
-                            Text(s.message, color = c.textPrimary, fontSize = 12.sp)
-                        }
-                        Text(
-                            text = if (s.success && s.rttMs != null) {
-                                "${String.format(Locale.US, "%.1f", s.rttMs)} ms · TTL ${s.ttl ?: "—"}"
-                            } else {
-                                "TIMEOUT"
-                            },
-                            color = if (s.success) c.healthy else c.fault,
-                            style = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                        )
-                    }
-                }
-            }
-
-            1 -> {
-                item {
-                    Button(
-                        onClick = {
-                            if (traceRunning) {
-                                traceJob?.cancel()
-                                traceRunning = false
-                            } else {
-                                hops.clear()
-                                traceRunning = true
-                                traceJob = scope.launch {
-                                    try {
-                                        for (ttl in 1..24) {
-                                            if (!isActive) break
-                                            val hop = DiagnosticsEngine.tracerouteHop(targetHost, ttl)
-                                            hops.add(hop)
-                                            if (hop.reachedDestination) break
-                                        }
-                                    } catch (_: CancellationException) {
-                                    } finally {
-                                        traceRunning = false
-                                    }
-                                }
-                            }
-                        },
-                        colors = ButtonDefaults.buttonColors(containerColor = if (traceRunning) c.fault else c.primary),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Icon(
-                            if (traceRunning) Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
-                            contentDescription = null,
-                            tint = if (traceRunning) Color.White else Color(0xFF00141A)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            if (traceRunning) "Stop Traceroute" else "Run Traceroute (Max 24 Hops)",
-                            color = if (traceRunning) Color.White else Color(0xFF00141A),
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-                }
-
-                val maxRtt = hops.mapNotNull { it.rttMs }.maxOrNull()?.coerceAtLeast(1.0) ?: 100.0
-                items(hops, key = { it.ttl }) { hop ->
-                    NocCard(elevated = hop.reachedDestination) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.weight(1f)) {
-                                StatusPill("${hop.ttl}", if (hop.reachedDestination) c.healthy else if (hop.timedOut) c.warning else c.primary)
-                                Column {
-                                    Text(
-                                        text = if (hop.timedOut) "* * *" else hop.ip,
-                                        color = if (hop.timedOut) c.textMuted else c.textPrimary,
-                                        style = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 13.sp, fontWeight = FontWeight.Bold)
-                                    )
-                                    if (hop.hostname.isNotBlank()) {
-                                        Text(hop.hostname, color = c.textMuted, fontSize = 11.sp, maxLines = 1)
-                                    }
-                                }
-                            }
-                            Text(
-                                text = hop.rttMs?.let { String.format(Locale.US, "%.1f ms", it) } ?: "—",
-                                color = if (hop.reachedDestination) c.healthy else c.primary,
-                                style = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                            )
-                        }
-                        if (hop.rttMs != null) {
-                            Spacer(modifier = Modifier.height(6.dp))
-                            LinearProgressIndicator(
-                                progress = { (hop.rttMs / maxRtt).toFloat().coerceIn(0.05f, 1f) },
-                                modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(4.dp)),
-                                color = if (hop.reachedDestination) c.healthy else c.primary,
-                                trackColor = c.surfaceElevated
-                            )
-                        }
-                    }
-                }
-            }
-
-            2 -> {
-                item {
-                    NocCard(elevated = true) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            FilterChip(
-                                selected = !customPortMode,
-                                onClick = { customPortMode = false },
-                                label = { Text("Common 25", fontSize = 11.sp) }
-                            )
-                            FilterChip(
-                                selected = customPortMode,
-                                onClick = { customPortMode = true },
-                                label = { Text("Custom Range", fontSize = 11.sp) }
-                            )
-                            FilterChip(
-                                selected = showClosedPorts,
-                                onClick = { showClosedPorts = !showClosedPorts },
-                                label = { Text("Show Closed", fontSize = 11.sp) }
-                            )
-                        }
-                        if (customPortMode) {
-                            Spacer(modifier = Modifier.height(6.dp))
-                            OutlinedTextField(
-                                value = portRangeInput,
-                                onValueChange = { portRangeInput = it },
-                                label = { Text("Ports (e.g. 1-1024 or 22,80,443)") },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                        }
-                        Spacer(modifier = Modifier.height(8.dp))
-                        Button(
-                            onClick = {
-                                if (portRunning) {
-                                    portJob?.cancel()
-                                    portRunning = false
-                                } else {
-                                    val ports = if (!customPortMode) {
-                                        DiagnosticsEngine.COMMON_PORTS.map { it.first }
-                                    } else {
-                                        parsePortList(portRangeInput)
-                                    }
-                                    portResults.clear()
-                                    portProgress = 0f
-                                    portRunning = true
-                                    portJob = scope.launch {
-                                        try {
-                                            var done = 0
-                                            DiagnosticsEngine.scanPortsBatch(targetHost, ports) { res ->
-                                                launch {
-                                                    portResults.add(res)
-                                                    done++
-                                                    portProgress = done.toFloat() / ports.size.coerceAtLeast(1)
-                                                }
-                                            }
-                                        } catch (_: CancellationException) {
-                                        } finally {
-                                            portRunning = false
-                                        }
-                                    }
-                                }
-                            },
-                            colors = ButtonDefaults.buttonColors(containerColor = if (portRunning) c.fault else c.primary),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text(
-                                if (portRunning) "Stop Port Scan" else "Start TCP Scan",
-                                color = if (portRunning) Color.White else Color(0xFF00141A),
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
-                        if (portRunning || portProgress > 0f) {
-                            Spacer(modifier = Modifier.height(8.dp))
-                            LinearProgressIndicator(
-                                progress = { portProgress },
-                                modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(4.dp)),
-                                color = c.primary,
-                                trackColor = c.surface
-                            )
-                        }
-                    }
-                }
-
-                val filteredPorts = portResults
-                    .filter { showClosedPorts || it.open }
-                    .sortedWith(compareByDescending<PortScanResult> { it.open }.thenBy { it.port })
-
-                item {
-                    SectionHeader("Results (${portResults.count { it.open }} open / ${portResults.size} scanned)")
-                }
-
-                items(filteredPorts, key = { it.port }) { p ->
-                    NocCard {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Text(
-                                    "${p.port}/TCP",
-                                    color = if (p.open) c.healthy else c.textMuted,
-                                    style = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 13.sp, fontWeight = FontWeight.Bold)
-                                )
-                                Text(p.service, color = c.textPrimary, fontSize = 12.sp)
-                            }
-                            StatusPill(if (p.open) "OPEN · ${p.latencyMs}ms" else "CLOSED", if (p.open) c.healthy else c.textMuted)
-                        }
-                        if (p.banner.isNotBlank()) {
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(c.surfaceElevated)
-                                    .padding(horizontal = 8.dp, vertical = 4.dp)
-                            ) {
-                                Text(p.banner, color = c.textMuted, style = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 10.sp), maxLines = 1)
-                            }
-                        }
-                    }
-                }
-            }
+    fun computePingStats(samples: List<PingSample>): PingStats {
+        if (samples.isEmpty()) return PingStats()
+        val sent = samples.size
+        val rtts = samples.mapNotNull { it.rttMs }
+        val recv = rtts.size
+        val loss = ((sent - recv).toDouble() / sent.toDouble()) * 100.0
+        if (rtts.isEmpty()) {
+            return PingStats(sent = sent, received = 0, lossPercent = loss)
         }
-        item { Spacer(modifier = Modifier.height(8.dp)) }
-    }
-}
-
-private fun parsePortList(raw: String): List<Int> {
-    val result = linkedSetOf<Int>()
-    raw.split(",").forEach { token ->
-        val t = token.trim()
-        if (t.contains("-")) {
-            val parts = t.split("-")
-            val s = parts.getOrNull(0)?.toIntOrNull()
-            val e = parts.getOrNull(1)?.toIntOrNull()
-            if (s != null && e != null) {
-                val lo = minOf(s, e).coerceIn(1, 65535)
-                val hi = maxOf(s, e).coerceIn(1, 65535)
-                for (p in lo..minOf(hi, lo + 2048)) result.add(p)
-            }
+        val min = rtts.minOrNull()
+        val max = rtts.maxOrNull()
+        val avg = rtts.average()
+        val jitter = if (rtts.size >= 2) {
+            rtts.zipWithNext { a, b -> abs(b - a) }.average()
         } else {
-            t.toIntOrNull()?.takeIf { it in 1..65535 }?.let { result.add(it) }
+            0.0
+        }
+        return PingStats(sent, recv, loss, min, avg, max, jitter)
+    }
+
+    suspend fun tracerouteHop(rawHost: String, ttl: Int, timeoutSec: Int = 1): TracerouteHop =
+        withContext(Dispatchers.IO) {
+            val host = sanitizeHost(rawHost)
+                ?: return@withContext TracerouteHop(ttl, "*", "Invalid target", null, true, false)
+
+            val resolvedTargetIp = try {
+                InetAddress.getByName(host).hostAddress
+            } catch (_: Exception) {
+                null
+            }
+
+            try {
+                val startNs = System.nanoTime()
+                val proc = ProcessBuilder(
+                    "/system/bin/ping",
+                    "-c", "1",
+                    "-t", ttl.coerceIn(1, 30).toString(),
+                    "-W", timeoutSec.coerceIn(1, 3).toString(),
+                    host
+                ).redirectErrorStream(true).start()
+
+                val output = proc.inputStream.bufferedReader().use(BufferedReader::readText)
+                val exit = proc.waitFor()
+                val elapsedMs = (System.nanoTime() - startNs) / 1_000_000.0
+
+                val timeMatch = TIME_REGEX.find(output)
+                val measuredRtt = timeMatch?.groupValues?.get(1)?.toDoubleOrNull()
+                val parenIp = PAREN_IP_REGEX.find(output)?.groupValues?.get(1)
+                val fromToken = FROM_REGEX.find(output)?.groupValues?.get(1)?.removeSuffix(":")
+                val hopIp = (parenIp ?: fromToken).orEmpty().trim()
+
+                val ttlExceeded = output.contains("Time to live exceeded", ignoreCase = true) ||
+                    output.contains("exceeded", ignoreCase = true)
+                val echoReply = output.contains("bytes from", ignoreCase = true)
+
+                if (hopIp.isBlank() || (!ttlExceeded && !echoReply)) {
+                    return@withContext TracerouteHop(ttl, "*", "", null, timedOut = true, reachedDestination = false)
+                }
+
+                val reached = exit == 0 &&
+                    echoReply &&
+                    !ttlExceeded &&
+                    (resolvedTargetIp == null || hopIp == resolvedTargetIp)
+
+                val revName = try {
+                    val addr = InetAddress.getByName(hopIp)
+                    val name = addr.canonicalHostName
+                    if (name == hopIp) "" else name
+                } catch (_: Exception) {
+                    ""
+                }
+
+                TracerouteHop(
+                    ttl = ttl,
+                    ip = hopIp,
+                    hostname = revName,
+                    rttMs = measuredRtt ?: elapsedMs,
+                    timedOut = false,
+                    reachedDestination = reached
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                TracerouteHop(ttl, "*", "", null, timedOut = true, reachedDestination = false)
+            }
+        }
+
+    suspend fun scanPort(rawHost: String, port: Int, timeoutMs: Int = 450): PortScanResult =
+        withContext(Dispatchers.IO) {
+            val host = sanitizeHost(rawHost) ?: rawHost
+            val service = SERVICE_MAP[port] ?: "TCP/$port"
+            val start = System.currentTimeMillis()
+            var socket: Socket? = null
+            try {
+                socket = Socket()
+                socket.connect(InetSocketAddress(host, port), timeoutMs)
+                val latency = System.currentTimeMillis() - start
+                val banner = grabBannerSafely(socket, port, host)
+                PortScanResult(port, service, true, latency, banner)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                PortScanResult(port, service, false, System.currentTimeMillis() - start, "")
+            } finally {
+                try { socket?.close() } catch (_: Exception) {}
+            }
+        }
+
+    private fun grabBannerSafely(socket: Socket, port: Int, host: String): String {
+        return try {
+            socket.soTimeout = 300
+            if (port == 80 || port == 8080) {
+                val req = "HEAD / HTTP/1.0\r\nHost: $host\r\n\r\n"
+                socket.getOutputStream().write(req.toByteArray())
+                socket.getOutputStream().flush()
+            }
+            val reader = BufferedReader(InputStreamReader(socket.getInputStream()))
+            val firstLine = reader.readLine().orEmpty().trim()
+            firstLine.take(64)
+        } catch (_: Exception) {
+            ""
         }
     }
-    return if (result.isEmpty()) DiagnosticsEngine.COMMON_PORTS.map { it.first } else result.toList()
+
+    suspend fun scanPortsBatch(
+        host: String,
+        ports: List<Int>,
+        concurrency: Int = 20,
+        onResult: (PortScanResult) -> Unit
+    ) = coroutineScope {
+        val sem = Semaphore(concurrency)
+        ports.map { port ->
+            async(Dispatchers.IO) {
+                sem.withPermit {
+                    val res = scanPort(host, port)
+                    onResult(res)
+                }
+            }
+        }.awaitAll()
+    }
+
+    suspend fun sweepSubnet(
+        subnetCidr: String,
+        gatewayIp: String,
+        selfIp: String,
+        onProgress: (Int, Int) -> Unit,
+        onHostFound: (LanHost) -> Unit
+    ) = coroutineScope {
+        val cidr = CidrCalculator.calculate(subnetCidr)
+        if (!cidr.valid) return@coroutineScope
+        val startLong = CidrCalculator.ipv4ToLong(cidr.firstUsable) ?: return@coroutineScope
+        val endLong = CidrCalculator.ipv4ToLong(cidr.lastUsable) ?: return@coroutineScope
+        val count = ((endLong - startLong) + 1L).coerceAtMost(254L).toInt()
+        val ips = (0 until count).map { CidrCalculator.longToIpv4(startLong + it) }
+
+        val sem = Semaphore(24)
+        var done = 0
+        val lock = Any()
+        ips.map { ip ->
+            async(Dispatchers.IO) {
+                sem.withPermit {
+                    val host = probeLanHost(ip, gatewayIp, selfIp)
+                    if (host != null) {
+                        onHostFound(host)
+                    }
+                    val currentDone = synchronized(lock) {
+                        done += 1
+                        done
+                    }
+                    onProgress(currentDone, count)
+                }
+            }
+        }.awaitAll()
+    }
+
+    private fun probeLanHost(ip: String, gatewayIp: String, selfIp: String): LanHost? {
+        val start = System.currentTimeMillis()
+        var alive = if (ip == selfIp) {
+            true
+        } else {
+            try {
+                InetAddress.getByName(ip).isReachable(280)
+            } catch (_: Exception) {
+                false
+            }
+        }
+        val probePorts = listOf(80, 443, 22, 445, 53)
+        val openPorts = mutableListOf<Int>()
+        for (p in probePorts) {
+            try {
+                Socket().use { s ->
+                    s.connect(InetSocketAddress(ip, p), 140)
+                    openPorts.add(p)
+                    alive = true
+                }
+            } catch (_: Exception) {
+            }
+        }
+        if (!alive) return null
+        val rtt = (System.currentTimeMillis() - start).coerceAtLeast(1L)
+        val hostname = try {
+            val resolved = InetAddress.getByName(ip).canonicalHostName
+            if (resolved == ip) "" else resolved
+        } catch (_: Exception) {
+            ""
+        }
+        return LanHost(
+            ip = ip,
+            hostname = hostname,
+            rttMs = rtt,
+            openPorts = openPorts,
+            isGateway = ip == gatewayIp,
+            isSelf = ip == selfIp
+        )
+    }
+
+    suspend fun lookupDns(rawDomain: String, recordType: String): Pair<List<DnsRecord>, String> =
+        withContext(Dispatchers.IO) {
+            val domain = sanitizeHost(rawDomain)
+                ?: return@withContext emptyList<DnsRecord>() to "Invalid domain name"
+            val encDomain = URLEncoder.encode(domain, "UTF-8")
+            val encType = URLEncoder.encode(recordType.uppercase(), "UTF-8")
+            val url = URL("https://cloudflare-dns.com/dns-query?name=$encDomain&type=$encType")
+
+            try {
+                val conn = (url.openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 4000
+                    readTimeout = 4000
+                    setRequestProperty("Accept", "application/dns-json")
+                }
+                val code = conn.responseCode
+                val body = conn.inputStream.bufferedReader().use(BufferedReader::readText)
+                conn.disconnect()
+                if (code == 200) {
+                    val json = JSONObject(body)
+                    val answer = json.optJSONArray("Answer")
+                    val records = mutableListOf<DnsRecord>()
+                    if (answer != null) {
+                        for (i in 0 until answer.length()) {
+                            val obj = answer.getJSONObject(i)
+                            records.add(
+                                DnsRecord(
+                                    name = obj.optString("name", domain),
+                                    type = dnsTypeCodeToName(obj.optInt("type", 0), recordType),
+                                    ttl = obj.optInt("TTL", 0),
+                                    data = obj.optString("data", ""),
+                                    source = "DoH (Cloudflare)"
+                                )
+                            )
+                        }
+                    }
+                    val note = if (records.isEmpty()) {
+                        "No $recordType records returned (status ${json.optInt("Status")})"
+                    } else {
+                        ""
+                    }
+                    return@withContext records to note
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+            }
+
+            if (recordType.uppercase() in listOf("A", "AAAA")) {
+                return@withContext try {
+                    val addrs = InetAddress.getAllByName(domain)
+                    val recs = addrs.map {
+                        val isV6 = it.address.size == 16
+                        DnsRecord(
+                            name = domain,
+                            type = if (isV6) "AAAA" else "A",
+                            ttl = 0,
+                            data = it.hostAddress.orEmpty(),
+                            source = "System DNS"
+                        )
+                    }
+                    recs to "Used system resolver (DoH unavailable)"
+                } catch (e: Exception) {
+                    emptyList<DnsRecord>() to (e.message ?: "DNS lookup failed")
+                }
+            }
+
+            emptyList<DnsRecord>() to "DoH unreachable (required for $recordType records)"
+        }
+
+    private fun dnsTypeCodeToName(code: Int, fallback: String): String = when (code) {
+        1 -> "A"
+        2 -> "NS"
+        5 -> "CNAME"
+        6 -> "SOA"
+        12 -> "PTR"
+        15 -> "MX"
+        16 -> "TXT"
+        28 -> "AAAA"
+        else -> fallback
+    }
+
+    fun buildMagicPacket(macInput: String): Pair<ByteArray?, String> {
+        val hex = macInput.replace(":", "").replace("-", "").replace(" ", "").uppercase()
+        if (hex.length != 12 || !hex.all { it in '0'..'9' || it in 'A'..'F' }) {
+            return null to "MAC must be 12 hex characters (e.g. AA:BB:CC:DD:EE:FF)"
+        }
+        val macBytes = ByteArray(6) { i ->
+            hex.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+        }
+        val packet = ByteArray(102)
+        for (i in 0 until 6) packet[i] = 0xFF.toByte()
+        for (rep in 0 until 16) {
+            System.arraycopy(macBytes, 0, packet, 6 + rep * 6, 6)
+        }
+        return packet to ""
+    }
+
+    fun formatMagicPacketHex(packet: ByteArray): String {
+        val sb = StringBuilder()
+        packet.forEachIndexed { idx, b ->
+            if (idx > 0 && idx % 16 == 0) sb.append('\n')
+            else if (idx > 0) sb.append(' ')
+            sb.append(String.format("%02X", b))
+        }
+        return sb.toString()
+    }
+
+    suspend fun sendWakeOnLan(
+        macInput: String,
+        broadcastIp: String = "255.255.255.255",
+        port: Int = 9
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val (packet, err) = buildMagicPacket(macInput)
+        if (packet == null) return@withContext Result.failure(IllegalArgumentException(err))
+        try {
+            val target = InetAddress.getByName(broadcastIp.trim().ifBlank { "255.255.255.255" })
+            DatagramSocket().use { socket ->
+                socket.broadcast = true
+                val dgram = DatagramPacket(packet, packet.size, target, port.coerceIn(1, 65535))
+                socket.send(dgram)
+            }
+            Result.success("Sent 102-byte Magic Packet to ${target.hostAddress}:$port")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
 }
