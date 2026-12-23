@@ -287,9 +287,14 @@ fun DiagnosticsScreen(
                                 traceJob = scope.launch {
                                     try {
                                         var consecutiveTimeouts = 0
+                                        val seenIntermediateIps = mutableSetOf<String>()
                                         for (ttl in 1..24) {
                                             if (!isActive) break
-                                            val hop = DiagnosticsEngine.tracerouteHop(targetHost, ttl)
+                                            val hop = DiagnosticsEngine.tracerouteHop(
+                                                rawHost = targetHost,
+                                                ttl = ttl,
+                                                knownIntermediateIps = seenIntermediateIps
+                                            )
                                             hops.add(hop)
                                             if (hop.reachedDestination) break
                                             if (hop.timedOut) {
@@ -297,6 +302,9 @@ fun DiagnosticsScreen(
                                                 if (consecutiveTimeouts >= 4) break
                                             } else {
                                                 consecutiveTimeouts = 0
+                                                if (hop.ip.isNotBlank() && hop.ip != "*") {
+                                                    seenIntermediateIps.add(hop.ip)
+                                                }
                                             }
                                         }
                                     } catch (_: CancellationException) {
