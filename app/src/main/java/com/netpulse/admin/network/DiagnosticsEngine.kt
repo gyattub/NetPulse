@@ -129,59 +129,92 @@ object DiagnosticsEngine {
         return PingStats(sent, recv, loss, min, avg, max, jitter)
     }
 
-    suspend fun tracerouteHop(rawHost: String, ttl: Int, timeoutSec: Int = 1): TracerouteHop =
-        withContext(Dispatchers.IO) {
-            val host = sanitizeHost(rawHost)
-                ?: return@withContext TracerouteHop(ttl, "*", "Invalid target", null, true, false)
-            try {
-                val startNs = System.nanoTime()
-                val proc = ProcessBuilder(
-                    "/system/bin/ping",
-                    "-c", "1",
-                    "-t", ttl.coerceIn(1, 30).toString(),
-                    "-W", timeoutSec.coerceIn(1, 3).toString(),
-                    host
-                ).redirectErrorStream(true).start()
-                val output = proc.inputStream.bufferedReader().use(BufferedReader::readText)
-                val exit = proc.waitFor()
-                val elapsedMs = (System.nanoTime() - startNs) / 1_000_000.0
+    suspend fun tracerouteHop(
+        rawHost: String,
+        ttl: Int,
+        timeoutSec: Int = 1,
+        knownIntermediateIps: Set<String> = emptySet()
+    ): TracerouteHop = withContext(Dispatchers.IO) {
+        val host = sanitizeHost(rawHost)
+            ?: return@withContext TracerouteHop(ttl, "*", "Invalid target", null, true, false)
 
-                val timeMatch = TIME_REGEX.find(output)
-                val measuredRtt = timeMatch?.groupValues?.get(1)?.toDoubleOrNull()
-                val parenIp = PAREN_IP_REGEX.find(output)?.groupValues?.get(1)
-                val fromToken = FROM_REGEX.find(output)?.groupValues?.get(1)?.removeSuffix(":")
-                val hopIp = parenIp ?: fromToken ?: ""
-
-                val reached = exit == 0 && output.contains("bytes from", ignoreCase = true)
-                val ttlExceeded = output.contains("Time to live exceeded", ignoreCase = true) ||
-                    output.contains("exceeded", ignoreCase = true)
-
-                if (reached || (ttlExceeded && hopIp.isNotBlank())) {
-                    val cleanIp = hopIp.ifBlank { host }
-                    val revName = try {
-                        val addr = InetAddress.getByName(cleanIp)
-                        val name = addr.canonicalHostName
-                        if (name == cleanIp) "" else name
-                    } catch (_: Exception) {
-                        ""
-                    }
-                    TracerouteHop(
-                        ttl = ttl,
-                        ip = cleanIp,
-                        hostname = revName,
-                        rttMs = measuredRtt ?: elapsedMs,
-                        timedOut = false,
-                        reachedDestination = reached
-                    )
-                } else {
-                    TracerouteHop(ttl, "*", "", null, true, false)
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                TracerouteHop(ttl, "*", "", null, true, false)
-            }
+        val resolvedTargetIp = try {
+            InetAddress.getByName(host).hostAddress
+        } catch (_: Exception) {
+            null
         }
+
+        try {
+            val startNs = System.nanoTime()
+            val proc = ProcessBuilder(
+                "/system/bin/ping",
+                "-c", "1",
+                "-t", ttl.coerceIn(1, 30).toString(),
+                "-W", timeoutSec.coerceIn(1, 3).toString(),
+                host
+            ).redirectErrorStream(true).start()
+
+            val output = proc.inputStream.bufferedReader().use(BufferedReader::readText)
+            val exit = proc.waitFor()
+            val elapsedMs = (System.nanoTime() - startNs) / 1_000_000.0
+
+            val timeMatch = TIME_REGEX.find(output)
+            val measuredRtt = timeMatch?.groupValues?.get(1)?.toDoubleOrNull()
+            val parenIp = PAREN_IP_REGEX.find(output)?.groupValues?.get(1)
+            val fromToken = FROM_REGEX.find(output)?.groupValues?.get(1)?.removeSuffix(":")
+            val hopIp = (parenIp ?: fromToken).orEmpty().trim()
+
+            val ttlExceeded = output.contains("Time to live exceeded", ignoreCase = true) ||
+                output.contains("exceeded", ignoreCase = true)
+            val echoReply = output.contains("bytes from", ignoreCase = true)
+
+            if (hopIp.isBlank() || (!ttlExceeded && !echoReply)) {
+                return@withContext TracerouteHop(ttl, "*", "", null, timedOut = true, reachedDestination = false)
+            }
+
+            val matchesTarget = resolvedTargetIp != null && hopIp == resolvedTargetIp
+            val isDirectEchoWithoutPriorHops = exit == 0 &&
+                echoReply &&
+                !ttlExceeded &&
+                matchesTarget &&
+                ttl > 1 &&
+                knownIntermediateIps.isEmpty()
+
+            if (isDirectEchoWithoutPriorHops) {
+                return@withContext TracerouteHop(
+                    ttl = ttl,
+                    ip = hopIp,
+                    hostname = "ping -t ignored by Android (direct echo)",
+                    rttMs = measuredRtt ?: elapsedMs,
+                    timedOut = false,
+                    reachedDestination = true
+                )
+            }
+
+            val reached = exit == 0 && echoReply && !ttlExceeded && (resolvedTargetIp == null || matchesTarget)
+
+            val revName = try {
+                val addr = InetAddress.getByName(hopIp)
+                val name = addr.canonicalHostName
+                if (name == hopIp) "" else name
+            } catch (_: Exception) {
+                ""
+            }
+
+            TracerouteHop(
+                ttl = ttl,
+                ip = hopIp,
+                hostname = revName,
+                rttMs = measuredRtt ?: elapsedMs,
+                timedOut = false,
+                reachedDestination = reached
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            TracerouteHop(ttl, "*", "", null, timedOut = true, reachedDestination = false)
+        }
+    }
 
     suspend fun scanPort(rawHost: String, port: Int, timeoutMs: Int = 450): PortScanResult =
         withContext(Dispatchers.IO) {
